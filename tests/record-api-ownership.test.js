@@ -57,7 +57,19 @@ async function run() {
   assert.strictEqual(approved.data.revision, 2);
   assert.ok(approved.data.recordHash);
 
-  console.log('Decision Record API ownership test passed.');
+  const raceCreate = await request('/api/v1/council/run', KEY_A, {
+    method: 'POST', body: JSON.stringify({prompt:'Evaluate a synthetic concurrent Human Gate test.',mode:'simulation',providers:['openai']})
+  });
+  assert.strictEqual(raceCreate.status,200);
+  const raceId = (await raceCreate.json()).data.requestId;
+  const race = await Promise.all(['APPROVED','REJECTED'].map(decision => request(`/api/v1/council/runs/${raceId}/human-decision`, KEY_A,{
+    method:'POST',body:JSON.stringify({decision,comment:'synthetic concurrent decision'})
+  })));
+  assert.deepStrictEqual(race.map(r=>r.status).sort(),[200,409], 'only one concurrent terminal decision can persist');
+  const raceRead = await request(`/api/v1/council/runs/${raceId}`, KEY_A);
+  assert.strictEqual(raceRead.status,200);
+  assert.strictEqual((await raceRead.json()).data.revision,2);
+  console.log('Decision Record API ownership and concurrent Human Gate test passed.');
 }
 
 run().catch((error) => {

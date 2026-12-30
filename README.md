@@ -3,7 +3,7 @@
 Public site, governed runtime, documentation, and WordPress-bridge source for **OMOS — OneGodian Metaphysical Operating System™**.
 
 **Canonical governed runtime:** `https://omos.onegodian.com`  
-**Current runtime version:** `1.2.0`  
+**Current source release version:** `1.2.1` (production verification pending; see issue #57)
 **Project operating contract:** `docs/OMOS-PROJECT-OPERATING-CONTRACT.md`
 
 ## What OMOS is
@@ -113,6 +113,8 @@ Current runtime includes public and protected interfaces such as:
 
 - `/health`
 - `/api/health`
+- `/readyz`
+- `/build.json`
 - `/manifest`
 - `/api/manifest`
 - `/api/v1/providers`
@@ -280,3 +282,20 @@ Platform telemetry → Quantum-OHI analysis → recommendation → ACC approval/
 ## OneGodian LLM Synthesis Engine™ integration
 
 This repository follows the shared model-agnostic synthesis, OIPS portability, authority, provenance, and human-approval contract documented in [`docs/LLM-SYNTHESIS-ENGINE-INTEGRATION.md`](docs/LLM-SYNTHESIS-ENGINE-INTEGRATION.md). The canonical Synthesis Engine code authority remains `ohi-stack/onegodian-llm`; this repository implements only its own integration boundary.
+
+## Release candidate 1.2.1 — OMOS-REF-0001 recovery
+
+Canonical host remains `https://omos.onegodian.com`. This candidate keeps the existing Express runtime, Council, authenticated Decision Record, Human Gate, and ACC authority boundary. It does not certify the current production deployment.
+
+- Package version is authoritative across health, manifest, Decision Records, and build metadata. The direct Hostinger `server.js` entry exposes `/build.json`, including runtime start UTC and source Git SHA. If hosting strips Git metadata, set `OMOS_BUILD_SHA` to the **exact approved commit** and `OMOS_VERSION=1.2.1` via the existing environment controls. A stale environment version is visible as a configuration mismatch, not a new runtime version.
+- `/health` remains liveness; `/readyz` and `/api/v1/persistence` return 503 rather than falsely claiming durable storage when PostgreSQL is unavailable, not initialized, or not configured. A public readiness request cannot run schema migrations.
+- PostgreSQL startup initialization and existing additive migrations run on one checked-out client, serialized across processes. Record and append-only revision writes share one transaction. Stale revisions cannot overwrite a Human Gate decision. Remote PostgreSQL TLS verifies host certificates. Configure `OMOS_DB_SSL=true`; provide trusted `OMOS_DB_SSL_CA` only if required by the actual database. Unencrypted local loopback is limited to controlled local/CI use.
+- Provider keys remain server-side; configured providers are explicitly unverified until successful evidence-backed calls. No payment, identity provider, new external MCP or ACC action is activated.
+
+Before deploying: founder must approve the reviewed exact revision and migration/startup window; verify existing PostgreSQL backup and credentials without exposing them, check the configured runtime role can run the existing two additive migrations, confirm certificate validation and sample read/write in staging, and run `npm run preflight:production`. Stop on failures. Do not repurpose QR-V, ACC or World4 databases.
+
+After authorized deployment: compare `/build.json` to the exact revision and package version; require `/readyz` HTTP 200 with initialized durable persistence; run `npm run smoke:live`. With a founder-approved synthetic authenticated OMOS-REF-0001 transaction, capture a Decision Record through Human Gate, confirm ownership isolation and audit chain, restart the exact revision only after separate approval, reopen the same hash and ID from history, then record proof. Do not auto-approve an actual consequential outcome. Live provider probes, WordPress bridge, ACC and external connector certification remain separate gates.
+
+Dependency security gate: the committed clean npm lock resolves 175 runtime packages. Dec 30, 2026 npm audit found four high-severity packages in the dormant Firebase/Firestore gRPC dependency chain (GHSA-m9gg-hp2v-232j and GHSA-f596-whhp-79r4). This is a pre-existing dependency line in source, not a new runtime feature. Audit recommends a Firebase major upgrade; no unreviewed major upgrade, unsupported transitive override or audit force-fix included in this scoped runtime repair. Separately review, upgrade and regression-test the Firebase integration before full production certification.
+
+Rollback: restore the previous verified application revision and previous non-secret environment settings via Hostinger deployment history, retaining existing records and append-only audit data. Never delete, truncate, or reset the database. Rollback is not production certification.
