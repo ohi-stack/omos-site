@@ -24,15 +24,16 @@
     "connections:probe": "node scripts/connections-status.js --probe",
     "verify:persistence:restart": "node scripts/verify-decision-restart.js",
     "verify:production:reference-run": "node scripts/verify-production-reference-run.js",
-    "test:persistence-production": "node --test tests/persistence-production.test.js"
+    "test:persistence-production": "node --test tests/persistence-production.test.js",
+    "test:firebase-compat": "node --test tests/firebase-compat.test.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=24.12.0 <25"
   },
   "dependencies": {
     "compression": "^1.7.4",
     "express": "^4.19.2",
-    "firebase": "^12.19.0",
+    "firebase": "13.5.1",
     "helmet": "^7.1.0",
     "pg": "^8.12.0"
   }

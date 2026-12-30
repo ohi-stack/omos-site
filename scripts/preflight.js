@@ -72,8 +72,8 @@ async function run() {
   console.log('OMOS production preflight');
   console.log(`Node: ${process.version}`);
 
-  const major = Number(process.versions.node.split('.')[0]);
-  if (major < 20) fail('Node 20+ is required.');
+  const [major,minor] = process.versions.node.split('.').map(Number);
+  if (major !== 24 || minor < 12) fail('Node.js 24.12+ within 24.x is required by the reviewed Firebase dependency line.');
 
   for (const key of REQUIRED) {
     if (!String(process.env[key] || '').trim()) fail(`${key} is not configured.`);
