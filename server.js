@@ -3,6 +3,8 @@ const helmet = require("helmet");
 const compression = require("compression");
 const path = require("path");
 const fs = require("fs");
+const { initializePersistence, refreshPersistence, closeStore } = require("./src/runtime/decisionStore");
+const { buildMetadata } = require("./src/runtime/provenance");
 
 const { OMOSProcess } = require("./src/runtime/omos");
 const { runCouncil, getCouncilRun, listCouncilRuns, setHumanDecision, getPersistenceStatus } = require("./src/runtime/orchestrator");
@@ -12,7 +14,7 @@ const { renderCgcgPage, listCgcgSections } = require("./src/cgcgContributions");
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const OMOS_VERSION = process.env.OMOS_VERSION || "1.2.0";
+const OMOS_VERSION = buildMetadata.version;
 const CANONICAL_HOST = process.env.OMOS_CANONICAL_HOST || "https://omos.onegodian.com";
 const STORE_URL = process.env.ONEGODIAN_STORE_URL || "https://onegodian.com";
 const ORG_URL = process.env.ONEGODIAN_ORG_URL || "https://onegodian.org";
@@ -130,14 +132,14 @@ function manifestPayload() {
     ui: { designSystem: "OMOS UI v2.1 — Customer-First Operational Workspace", sharedHeader: true, sharedFooter: true, megaMenu: true, megaMenuColumns: 6, responsive: true, assets: ["/omos-ui.css","/mega-menu-v2.css","/omos-ui.js","/ask-workspace.js"] },
     navigation: megaMenu.map((item) => ({ label: item.label, groups: item.groups.map(([title]) => title) })),
     council: { name: "CGCG — Council of Models", foundingMembers: ["claude","gemini","chatgpt","grok"], contributions: { scope: "curated_historical_conversations", founderControlled: true, providerEndorsement: false, sections: listCgcgSections() } },
-    routes: { public: [...publicRoutes, "/ask/"], api: ["/health","/manifest","/api/health","/api/manifest","/api/v1/council/contributions","/process","/api/v1/council/run","/api/v1/council/runs","/api/v1/council/runs/:id","/api/v1/council/runs/:id/human-decision","/api/v1/providers","/api/v1/persistence"] },
+    routes: { public: [...publicRoutes, "/ask/"], api: ["/health","/readyz","/build.json","/manifest","/api/health","/api/manifest","/api/v1/council/contributions","/process","/api/v1/council/run","/api/v1/council/runs","/api/v1/council/runs/:id","/api/v1/council/runs/:id/human-decision","/api/v1/providers","/api/v1/persistence"] },
     endpoints: {
-      health: { method: "GET", path: "/health", authRequired: false }, manifest: { method: "GET", path: "/api/manifest", authRequired: false },
+      health: { method: "GET", path: "/health", authRequired: false }, readiness: { method: "GET", path: "/readyz", authRequired: false }, build: { method: "GET", path: "/build.json", authRequired: false }, manifest: { method: "GET", path: "/api/manifest", authRequired: false },
       process: { method: "POST", path: "/process", authRequired: true, authHeader: "x-omos-key" }, councilRun: { method: "POST", path: "/api/v1/council/run", authRequired: true, authHeader: "x-omos-key" },
       councilRuns: { method: "GET", path: "/api/v1/council/runs", authRequired: true, authHeader: "x-omos-key" }, councilRunRecord: { method: "GET", path: "/api/v1/council/runs/:id", authRequired: true, authHeader: "x-omos-key" },
       humanDecision: { method: "POST", path: "/api/v1/council/runs/:id/human-decision", authRequired: true, authHeader: "x-omos-key" }, providers: { method: "GET", path: "/api/v1/providers", authRequired: false }, persistence: { method: "GET", path: "/api/v1/persistence", authRequired: false }
     },
-    orchestration: { modes: ["simulation","hybrid","live"], providers: ["openai","anthropic","gemini","xai"], stages: ["ask","layer1","alignment","council_review","governed_synthesis","human_gate","decision_record"], rounds: ["independent_outputs","cross_model_review","human_synthesis"], crossReviewMatrix: "4x4 excluding self-review", signals: ["agreement_zones","contradictions","missing_evidence","novel_insights"], humanReviewRequired: true, modelAgreementIsNotFactualVerification: true, runRecord: true, runRecordStorage: persistence.backend, durableStorageStatus: persistence.durable ? "configured" : "memory_fallback_not_durable", persistence },
+    orchestration: { modes: ["simulation","hybrid","live"], providers: ["openai","anthropic","gemini","xai"], stages: ["ask","layer1","alignment","council_review","governed_synthesis","human_gate","decision_record"], rounds: ["independent_outputs","cross_model_review","human_synthesis"], crossReviewMatrix: "4x4 excluding self-review", signals: ["agreement_zones","contradictions","missing_evidence","novel_insights"], humanReviewRequired: true, modelAgreementIsNotFactualVerification: true, runRecord: true, runRecordStorage: persistence.backend, durableStorageStatus: persistence.durable ? "initialized" : persistence.configured || persistence.durableRequired ? "unavailable" : "memory_fallback_not_durable", persistence },
     wordpressPlugin: { compatibleHosts: ALLOWED_PLUGIN_ORIGINS, requiredEndpoints: ["/api/health","/api/manifest","/api/v1/providers"], shortcodes: ["[omos_manifest]","[omos_runtime_status]","[omos_bridge_builder]","[omos_tool_grid]","[omos_docs_grid]","[omos_ohi_pipeline]","[omos_about_llm]","[omos_algorithm_summary]","[omos_frequency_standard]","[omos_founder_perspective]"], pluginTargets: ["OneGodian.com","OneGodian.org","QuantumOHI.com"] },
     commerceBridge: { primaryStore: STORE_URL, target: STORE_URL }, platformApiBridge: { target: API_URL, role: "Shared platform API, connectors, adapters, registries, MCP, analytics, synchronization, and authorized execution backbone.", recommendedWidgets: ["runtime_health","provider_status","recent_council_runs","run_record","verification_status"] },
     links: { publicSite: ORG_URL, commerceSite: STORE_URL, platformApi: API_URL, quantumOhi: QUANTUM_OHI_URL, omosSite: CANONICAL_HOST },
@@ -149,6 +151,12 @@ app.use(express.json({ limit: "256kb" }));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(compression());
 
+function safeRunError(res,error,operation){
+ const code=error?.message;
+ const codes={prompt_required:400,provider_required:400,invalid_human_decision:400,invalid_stage_transition:409,record_revision_conflict:409,record_owner_mismatch:404,durable_postgresql_required:503,database_unavailable:503,database_tls_required:503,database_configuration_invalid:503};
+ const status=Object.hasOwn(codes,code)?codes[code]:500;
+ return res.status(status).json({error:operation,message:status===500?"request_failed":code});
+}
 function requireApiKey(req,res,next){const meta=verifyApiKey(req.headers["x-omos-key"]);if(!meta)return res.status(401).json({error:"unauthorized",message:"A valid x-omos-key header is required."});req.apiKeyMeta=meta;next();}
 function escapeHtml(value){return String(value).replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/\"/g,"&quot;").replace(/'/g,"&#039;");}
 function megaHtml(item,index){const groups=item.groups.map(([title,links])=>`<div class="omos-mega-group"><div class="omos-mega-title">${escapeHtml(title)}</div>${links.map(([label,href])=>`<a href="${escapeHtml(href)}">${escapeHtml(label)}</a>`).join("")}</div>`).join("");return `<div class="omos-nav-item"><button class="omos-nav-button" aria-expanded="false" aria-controls="mega-${index}">${escapeHtml(item.label)} <span>⌄</span></button><div class="omos-mega" id="mega-${index}">${groups}</div></div>`;}
@@ -170,23 +178,32 @@ function renderGeneratedPage(route){const meta=pageMeta[route]||pageMeta["/"];co
 function sendPage(res,route){if(route==="/council/contributions"||route.startsWith("/council/"))return res.send(applyGlobalShell(renderCgcgPage(route),route));const meta=pageMeta[route]||pageMeta["/"];const filePath=meta[4]?path.join(__dirname,"src/pages",meta[4]):null;if(filePath&&fs.existsSync(filePath)){const html=fs.readFileSync(filePath,"utf8");if(route==="/")return res.send(applyHomeNavigation(html));if(route==="/admin")return res.send(html);return res.send(applyGlobalShell(html,route));}return res.send(renderGeneratedPage(route));}
 
 function providerStatus(){return ["openai","anthropic","gemini","xai"].map((name)=>{try{const adapter=require(`./src/adapters/${name}`);const configured=Boolean(adapter.isConfigured());return{provider:name,configured,status:configured?"configured_untested":"simulation_only",healthVerified:false};}catch(error){return{provider:name,configured:false,status:"adapter_error",healthVerified:false};}});}
-function healthPayload(){const manifest=manifestPayload();const providers=providerStatus();return{status:"ok",service:manifest.id,version:OMOS_VERSION,environment:manifest.environment,canonicalHost:CANONICAL_HOST,ui:manifest.ui,persistence:getPersistenceStatus(),publicRouteCount:publicRoutes.length,orchestration:{providers,configuredProviderCount:providers.filter((p)=>p.configured).length,liveProviderCount:providers.filter((p)=>p.healthVerified).length,providerHealthVerification:"not_implemented",crossModelReview:true,runRecordApi:true,humanDecisionApi:true,durablePersistence:getPersistenceStatus().durable}};}
+function persistenceReady(persistence){return persistence.initialized&&!persistence.error&&(!persistence.configured&&!persistence.durableRequired||persistence.durable);}
+function healthPayload(){const manifest=manifestPayload();const providers=providerStatus();return{status:persistenceReady(getPersistenceStatus())?"ok":"degraded",service:manifest.id,version:OMOS_VERSION,environment:manifest.environment,canonicalHost:CANONICAL_HOST,ui:manifest.ui,persistence:getPersistenceStatus(),publicRouteCount:publicRoutes.length,orchestration:{providers,configuredProviderCount:providers.filter((p)=>p.configured).length,liveProviderCount:providers.filter((p)=>p.healthVerified).length,providerHealthVerification:"not_implemented",crossModelReview:true,runRecordApi:true,humanDecisionApi:true,durablePersistence:getPersistenceStatus().durable}};}
 
-app.get(["/health","/api/health"],(req,res)=>res.json(healthPayload()));
+app.get(["/health","/api/health"],(req,res)=>res.set("Cache-Control","no-store").json(healthPayload()));
+app.get("/readyz",async(req,res)=>{const persistence=await refreshPersistence();const ready=persistenceReady(persistence);return res.set("Cache-Control","no-store").status(ready?200:503).json({status:ready?"ready":"not_ready",persistence});});
+app.get("/build.json",(req,res)=>res.set("Cache-Control","no-store").json(buildMetadata));
 app.get(["/manifest","/api/manifest"],(req,res)=>res.json({...manifestPayload(),providerStatus:providerStatus(),generatedAtUtc:new Date().toISOString()}));
 app.get("/api/v1/council/contributions",(req,res)=>res.json({name:"CGCG — Council of Models",type:"council_member_contributions",scope:"curated historical contributions",operator:"ONEGODIAN, LLC",providerEndorsement:false,sections:listCgcgSections()}));
 app.get(["/cgcg","/cgcg/"],(req,res)=>res.redirect(308,"/council"));
 for(const member of ["claude","gemini","chatgpt","grok"]){app.get([`/cgcg/${member}`,`/cgcg/${member}/`],(req,res)=>res.redirect(308,`/council/${member}`));}
 app.get("/api/cgcg",(req,res)=>res.redirect(308,"/api/v1/council/contributions"));
 app.get("/api/v1/providers",(req,res)=>res.json({status:"ok",providers:providerStatus()}));
-app.get("/api/v1/persistence",(req,res)=>res.json({status:"ok",persistence:getPersistenceStatus()}));
+app.get("/api/v1/persistence",async(req,res)=>{const persistence=await refreshPersistence();const ready=persistenceReady(persistence);return res.set("Cache-Control","no-store").status(ready?200:503).json({status:ready?"ok":"unavailable",persistence});});
 for(const route of publicRoutes){app.get(route,(req,res)=>sendPage(res,route));app.get(`${route}/`,(req,res)=>sendPage(res,route));}
 app.get("/admin",(req,res)=>sendPage(res,"/admin"));
 app.post("/process",requireApiKey,rateLimit(),(req,res)=>{const result=OMOSProcess(req.body);res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data:result});});
-app.post("/api/v1/council/run",requireApiKey,rateLimit(),async(req,res)=>{try{const data=await runCouncil({prompt:req.body.prompt||req.body.input||req.body.question,context:req.body.context||{},providers:Array.isArray(req.body.providers)?req.body.providers:undefined,mode:req.body.mode||"auto"});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data});}catch(error){const status=error.message==="prompt_required"||error.message==="provider_required"?400:500;res.status(status).json({error:"council_run_failed",message:error.message});}});
-app.get("/api/v1/council/runs",requireApiKey,async(req,res)=>{try{const data=await listCouncilRuns(req.query.limit);res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data,persistence:getPersistenceStatus()});}catch(error){res.status(500).json({error:"run_history_failed",message:error.message});}});
-app.get("/api/v1/council/runs/:id",requireApiKey,async(req,res)=>{try{const record=await getCouncilRun(req.params.id);if(!record)return res.status(404).json({error:"run_not_found",requestId:req.params.id});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data:record,persistence:getPersistenceStatus()});}catch(error){res.status(500).json({error:"run_read_failed",message:error.message});}});
-app.post("/api/v1/council/runs/:id/human-decision",requireApiKey,rateLimit(),async(req,res)=>{try{const decision=String(req.body.decision||'').toUpperCase();if(!['APPROVED','REJECTED'].includes(decision))return res.status(400).json({error:"invalid_human_decision",message:"decision must be APPROVED or REJECTED"});const record=await setHumanDecision(req.params.id,decision,req.body.comment||'',req.apiKeyMeta.name);if(!record)return res.status(404).json({error:"run_not_found",requestId:req.params.id});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data:record,persistence:getPersistenceStatus()});}catch(error){res.status(500).json({error:"human_decision_failed",message:error.message});}});
+app.post("/api/v1/council/run",requireApiKey,rateLimit(),async(req,res)=>{try{const data=await runCouncil({prompt:req.body.prompt||req.body.input||req.body.question,context:req.body.context||{},providers:Array.isArray(req.body.providers)?req.body.providers:undefined,mode:req.body.mode||"auto"});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data});}catch(error){safeRunError(res,error,"council_run_failed");}});
+app.get("/api/v1/council/runs",requireApiKey,async(req,res)=>{try{const data=await listCouncilRuns(req.query.limit);res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data,persistence:getPersistenceStatus()});}catch(error){safeRunError(res,error,"run_history_failed");}});
+app.get("/api/v1/council/runs/:id",requireApiKey,async(req,res)=>{try{const record=await getCouncilRun(req.params.id);if(!record)return res.status(404).json({error:"run_not_found",requestId:req.params.id});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data:record,persistence:getPersistenceStatus()});}catch(error){safeRunError(res,error,"run_read_failed");}});
+app.post("/api/v1/council/runs/:id/human-decision",requireApiKey,rateLimit(),async(req,res)=>{try{const decision=String(req.body.decision||'').toUpperCase();if(!['APPROVED','REJECTED'].includes(decision))return res.status(400).json({error:"invalid_human_decision",message:"decision must be APPROVED or REJECTED"});const record=await setHumanDecision(req.params.id,decision,req.body.comment||'',req.apiKeyMeta.name);if(!record)return res.status(404).json({error:"run_not_found",requestId:req.params.id});res.json({status:"ok",apiKey:{name:req.apiKeyMeta.name,plan:req.apiKeyMeta.plan},data:record,persistence:getPersistenceStatus()});}catch(error){safeRunError(res,error,"human_decision_failed");}});
 app.use(express.static(path.join(__dirname,"public"),{redirect:false}));
 app.use((req,res)=>res.status(404).json({error:"not_found",message:"Route not found in OMOS runtime manifest.",manifest:"/manifest"}));
-app.listen(Number(PORT)||3000,"0.0.0.0",()=>console.log(`OMOS running on ${PORT} · persistence=${getPersistenceStatus().backend}`));
+// Keep public routes/liveness accessible while durable initialization runs.
+// Readiness and governed record work fail closed when PostgreSQL is unavailable.
+initializePersistence().catch(()=>console.error("OMOS persistence unavailable during startup"));
+const server=app.listen(Number(PORT)||3000,"0.0.0.0",()=>console.log(`OMOS running on ${server.address().port} · persistence=${getPersistenceStatus().backend}`));
+function shutdown(){server.close(()=>closeStore().catch(()=>{}).finally(()=>process.exit(0)));}
+process.once("SIGTERM",shutdown);
+process.once("SIGINT",shutdown);

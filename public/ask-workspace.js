@@ -184,15 +184,15 @@
       const providersPayload = await providersResponse.json();
       const persistencePayload = await persistenceResponse.json();
       const providers = providersPayload.providers || [];
-      const live = providers.filter((item) => item.configured).length;
+      const configured = providers.filter((item) => item.configured).length;
       const persistence = persistencePayload.persistence || {};
       $('runtimeStatus').textContent = health.status === 'ok' ? `v${health.version}` : 'Unavailable';
-      $('providerCount').textContent = `${live}/${providers.length} live`;
-      $('persistenceMini').textContent = persistence.durable ? 'Durable' : 'Memory';
+      $('providerCount').textContent = `${configured}/${providers.length} configured`;
+      $('persistenceMini').textContent = persistence.durable ? 'Durable' : persistence.configured || persistence.durableRequired ? 'Unavailable' : 'Memory';
       $('persistenceStatus').textContent = persistence.durable
         ? `Decision Records: ${persistence.backend} durable storage is configured${persistence.initialized ? ' and initialized' : ''}.`
-        : 'Decision Records: memory fallback only. Configure DATABASE_URL before claiming restart-safe persistence.';
-      $('providerGrid').innerHTML = providers.map((item) => `<div class="ask-provider" data-state="${escapeHtml(item.status)}"><span>${escapeHtml(item.provider)}</span><strong>${escapeHtml(item.configured ? 'Live' : 'Simulation')}</strong></div>`).join('');
+        : persistence.configured || persistence.durableRequired ? 'Decision Records: durable PostgreSQL unavailable or initializing. Governed runs are not ready.' : 'Decision Records: memory fallback only. Configure DATABASE_URL before claiming restart-safe persistence.';
+      $('providerGrid').innerHTML = providers.map((item) => `<div class="ask-provider" data-state="${escapeHtml(item.status)}"><span>${escapeHtml(item.provider)}</span><strong>${escapeHtml(item.healthVerified ? 'Verified live' : item.configured ? 'Configured, unverified' : 'Simulation')}</strong></div>`).join('');
     } catch (error) {
       $('runtimeStatus').textContent = 'Unavailable';
       $('providerCount').textContent = 'Unknown';

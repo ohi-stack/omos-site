@@ -15,7 +15,7 @@ const REQUIRED = [
 
 const EXPECTED = {
   NODE_ENV: 'production',
-  OMOS_VERSION: '1.1.0',
+  OMOS_VERSION: require('../package.json').version,
   OMOS_CANONICAL_HOST: 'https://omos.onegodian.com',
   OMOS_REQUIRE_DURABLE_DB: 'true',
   OMOS_ALLOW_MEMORY_PERSISTENCE: 'false'

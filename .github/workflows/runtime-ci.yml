@@ -41,7 +41,7 @@ jobs:
           node-version: '20'
 
       - name: Install dependencies
-        run: npm install
+        run: npm ci --ignore-scripts
 
       - name: Syntax checks
         run: npm run check
@@ -81,6 +81,9 @@ jobs:
           OMOS_REQUIRE_DURABLE_DB: 'false'
         run: npm run test:decision-record
 
+      - name: Direct-entry readiness and transactional pool regression
+        run: npm run test:persistence-production
+
       - name: PostgreSQL migration and cross-process restart verification
         env:
           OMOS_REQUIRE_DURABLE_DB: 'true'
@@ -89,7 +92,6 @@ jobs:
       - name: Production preflight contract
         env:
           NODE_ENV: production
-          OMOS_VERSION: '1.1.0'
           OMOS_CANONICAL_HOST: https://omos.onegodian.com
           OMOS_BUILD_SHA: ${{ github.sha }}
           OMOS_DB_SSL: 'false'
@@ -98,7 +100,7 @@ jobs:
           OMOS_ALLOW_MEMORY_PERSISTENCE: 'false'
         run: |
           HASH=$(node -e "const c=require('crypto');process.stdout.write(c.createHash('sha256').update('omos-ci-production-key').digest('hex'))")
-          OMOS_API_KEYS="ci-production:${HASH}:developer" npm run preflight:production
+          OMOS_VERSION="$(node -p 'require("./package.json").version')" OMOS_API_KEYS="ci-production:${HASH}:developer" npm run preflight:production
 
       - name: Start runtime with durable PostgreSQL
         run: |

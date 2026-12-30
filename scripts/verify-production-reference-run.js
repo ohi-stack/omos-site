@@ -2,7 +2,7 @@ const fs = require('fs');
 
 const BASE = String(process.env.OMOS_BASE_URL || 'https://omos.onegodian.com').replace(/\/$/, '');
 const API_KEY = String(process.env.OMOS_PRODUCTION_KEY || '').trim();
-const EXPECTED_VERSION = String(process.env.OMOS_EXPECTED_VERSION || '1.1.0').trim();
+const EXPECTED_VERSION = String(process.env.OMOS_EXPECTED_VERSION || require('../package.json').version).trim();
 const EXPECTED_SHA = String(process.env.OMOS_EXPECTED_SHA || '').trim();
 const PHASE = String(process.env.OMOS_PROOF_PHASE || 'create').trim().toLowerCase();
 const REFERENCE_MODE = String(process.env.OMOS_REFERENCE_MODE || 'simulation').trim().toLowerCase();

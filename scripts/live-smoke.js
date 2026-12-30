@@ -1,7 +1,7 @@
 const https = require('https');
 
 const BASE = (process.env.OMOS_BASE_URL || 'https://omos.onegodian.com').replace(/\/$/, '');
-const EXPECTED_VERSION = process.env.OMOS_EXPECTED_VERSION || '1.1.0';
+const EXPECTED_VERSION = process.env.OMOS_EXPECTED_VERSION || require('../package.json').version;
 const EXPECTED_SHA = String(process.env.OMOS_EXPECTED_SHA || '').trim();
 
 function request(path) {
@@ -110,6 +110,11 @@ async function run() {
     assert(persistence.persistence?.durable === true, 'durable PostgreSQL persistence is not active');
     assert(persistence.persistence?.initialized === true, 'PostgreSQL persistence is not initialized');
     assert(!persistence.persistence?.error, `persistence reports error: ${persistence.persistence?.error}`);
+  });
+
+  await gate('readiness', async () => {
+    const ready = await json('/readyz');
+    assert(ready.status === 'ready' && ready.persistence?.durable === true, 'runtime does not report initialized durable readiness');
   });
 
   await gate('providers', async () => {

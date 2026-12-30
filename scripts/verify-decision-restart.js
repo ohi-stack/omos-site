@@ -10,7 +10,7 @@ async function childWrite() {
     requestId,
     ownerId,
     schemaVersion: 'restart-verification-1.0',
-    runtimeVersion: process.env.OMOS_VERSION || '1.1.0',
+    runtimeVersion: require('../package.json').version,
     mode: 'verification',
     currentStage: 6,
     stages: [

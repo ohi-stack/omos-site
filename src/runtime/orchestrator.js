@@ -1,10 +1,13 @@
 const crypto = require('crypto');
+const { buildMetadata } = require('./provenance');
 const {
   saveRecord,
   getRecord,
   listRecords,
   summary,
   getPersistenceStatus,
+  initializePersistence,
+  refreshPersistence,
   verifyAuditChain
 } = require('./decisionStore');
 
@@ -246,6 +249,9 @@ async function runCouncil({ prompt, context = {}, providers = PROVIDERS, mode = 
   const startedAt = new Date().toISOString();
   const selectedProviders = providers.filter((name) => PROVIDERS.includes(name));
   if (!selectedProviders.length) throw new Error('provider_required');
+  await initializePersistence();
+  const readiness = await refreshPersistence();
+  if (readiness.configured && !readiness.durable) throw Error('database_unavailable');
 
   const stages = [
     { id: 1, key: 'ask', label: 'Ask OMOS', status: 'COMPLETE', startedAt },
@@ -281,7 +287,7 @@ async function runCouncil({ prompt, context = {}, providers = PROVIDERS, mode = 
     ownerId,
     ownerLabel: owner?.name || current?.name || null,
     schemaVersion: '1.4.0',
-    runtimeVersion: process.env.OMOS_VERSION || '1.1.0',
+    runtimeVersion: buildMetadata.version,
     mode: actualMode,
     rawPrompt,
     canonicalPrompt: layer1.canonicalInput,

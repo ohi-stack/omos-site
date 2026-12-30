@@ -9,13 +9,14 @@ const MAX_MEMORY_RUNS = 200;
 let pool = null;
 let initialized = false;
 let initializationError = null;
+let initializing = null;
 
 function databaseConfigured() {
   return Boolean(process.env.DATABASE_URL);
 }
 
 function durableRequired() {
-  return process.env.OMOS_REQUIRE_DURABLE_DB === 'true' || (process.env.NODE_ENV === 'production' && process.env.OMOS_ALLOW_MEMORY_PERSISTENCE !== 'true');
+  return process.env.OMOS_REQUIRE_DURABLE_DB === 'true' || process.env.NODE_ENV === 'production';
 }
 
 function requireOwner(ownerId) {
@@ -24,22 +25,59 @@ function requireOwner(ownerId) {
   return normalized;
 }
 
+function databaseOptions() {
+  const url = new URL(process.env.DATABASE_URL);
+  if (!['postgres:', 'postgresql:'].includes(url.protocol)) throw Error('database_configuration_invalid');
+  const local = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  const sslDisabled = process.env.OMOS_DB_SSL === 'false';
+  if (sslDisabled && !local) throw Error('database_tls_required');
+  const sslMode = url.searchParams.get('sslmode');
+  if (sslMode && !['require', 'verify-full', ...(sslDisabled && local ? ['disable'] : [])].includes(sslMode)) throw Error('database_tls_required');
+  for (const key of ['ssl', 'sslcert', 'sslkey', 'sslrootcert']) {
+    if (url.searchParams.has(key)) throw Error('database_configuration_invalid');
+  }
+  // pg connection-string SSL parameters otherwise replace our verified TLS options.
+  url.searchParams.delete('sslmode');
+  const ca = process.env.OMOS_DB_SSL_CA;
+  const max = Number(process.env.OMOS_DB_POOL_MAX || 5);
+  if (!Number.isInteger(max) || max < 1 || max > 50) throw Error('database_configuration_invalid');
+  return {
+    connectionString: url.toString(),
+    ssl: sslDisabled ? false : { rejectUnauthorized: true, ...(ca ? { ca: ca.replace(/\\n/g, '\n') } : {}) },
+    max, idleTimeoutMillis: 30000, connectionTimeoutMillis: 10000
+  };
+}
+
+function markUnavailable() {
+  initialized = false;
+  initializationError = 'database_unavailable';
+}
+
 function getPool() {
   if (!databaseConfigured()) return null;
   if (pool) return pool;
   const { Pool } = require('pg');
-  pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
-    ssl: process.env.OMOS_DB_SSL === 'false' ? false : { rejectUnauthorized: false },
-    max: Number(process.env.OMOS_DB_POOL_MAX || 5),
-    idleTimeoutMillis: 30000,
-    connectionTimeoutMillis: 10000
-  });
-  pool.on('error', (error) => {
-    initializationError = error;
-    console.error('OMOS decision-store pool error:', error.message);
+  pool = new Pool(databaseOptions());
+  pool.on('error', () => {
+    markUnavailable();
+    console.error('OMOS decision-store pool unavailable');
   });
   return pool;
+}
+
+async function withTransaction(db, work) {
+  const client = await db.connect();
+  try {
+    await client.query('BEGIN');
+    const result = await work(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); } catch (_) { markUnavailable(); }
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function canonicalRecord(record) {
@@ -72,57 +110,73 @@ function calculateRecordHash(record, revision, previousRecordHash) {
   return `sha256:${crypto.createHash('sha256').update(JSON.stringify(payload)).digest('hex')}`;
 }
 
-async function applyMigrations(db) {
-  await db.query(`
+async function applyMigrations(client) {
+  // Serialize concurrent processes before creating/checking migration history.
+  await client.query('SELECT pg_advisory_xact_lock(1936028271, 1096040771)');
+  await client.query(`
     CREATE TABLE IF NOT EXISTS omos_schema_migrations (
       migration_id TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
-
   const migrationDir = path.join(__dirname, '..', '..', 'db', 'migrations');
   const files = fs.readdirSync(migrationDir).filter((name) => /^\d+.*\.sql$/.test(name)).sort();
   for (const file of files) {
-    const already = await db.query('SELECT 1 FROM omos_schema_migrations WHERE migration_id = $1', [file]);
+    const already = await client.query('SELECT 1 FROM omos_schema_migrations WHERE migration_id = $1', [file]);
     if (already.rowCount) continue;
     const sql = fs.readFileSync(path.join(migrationDir, file), 'utf8');
-    await db.query('BEGIN');
-    try {
-      await db.query(sql);
-      await db.query('INSERT INTO omos_schema_migrations (migration_id) VALUES ($1)', [file]);
-      await db.query('COMMIT');
-    } catch (error) {
-      await db.query('ROLLBACK');
-      throw error;
-    }
+    await client.query(sql);
+    await client.query('INSERT INTO omos_schema_migrations (migration_id) VALUES ($1)', [file]);
   }
 }
 
 async function initializePersistence() {
+  if (initialized && !initializationError) return getPersistenceStatus();
+  if (initializing) return initializing;
   if (!databaseConfigured()) {
-    if (durableRequired()) throw new Error('durable_postgresql_required');
-    initialized = true;
-    return getPersistenceStatus();
-  }
-  const db = getPool();
-  try {
-    await db.query('SELECT 1');
-    await applyMigrations(db);
+    if (durableRequired()) {
+      initializationError = 'durable_postgresql_required';
+      throw Error(initializationError);
+    }
     initialized = true;
     initializationError = null;
     return getPersistenceStatus();
-  } catch (error) {
-    initializationError = error;
-    throw error;
   }
+  initializing = Promise.resolve().then(async () => {
+    try {
+      await withTransaction(getPool(), async (client) => {
+        await client.query('SELECT 1');
+        await applyMigrations(client);
+      });
+      initialized = true;
+      initializationError = null;
+      return getPersistenceStatus();
+    } catch (error) {
+      markUnavailable();
+      if (['database_configuration_invalid', 'database_tls_required'].includes(error.message)) initializationError = error.message;
+      throw Error(initializationError);
+    } finally {
+      initializing = null;
+    }
+  });
+  return initializing;
 }
 
 async function ensureSchema() {
   if (!initialized) await initializePersistence();
 }
 
+async function refreshPersistence() {
+  // A public status request never starts migrations. Initialization occurs on startup or authorized work.
+  if (databaseConfigured() && initialized) {
+    try { await getPool().query('SELECT 1'); }
+    catch (_) { markUnavailable(); }
+  }
+  return getPersistenceStatus();
+}
+
 function remember(record) {
-  MEMORY_STORE.set(record.requestId, record);
+  MEMORY_STORE.set(record.requestId, JSON.parse(JSON.stringify(record)));
   while (MEMORY_STORE.size > MAX_MEMORY_RUNS) {
     const oldest = MEMORY_STORE.keys().next().value;
     MEMORY_STORE.delete(oldest);
@@ -162,80 +216,76 @@ function applyAuditMetadata(record, revision, previousRecordHash) {
 
 async function saveRecord(record, ownerId) {
   const owner = requireOwner(ownerId || record.ownerId);
-  record.ownerId = owner;
+  const next = JSON.parse(JSON.stringify(record));
+  next.ownerId = owner;
+
+  function revisionMetadata(existing) {
+    if (existing && existing.owner_id !== owner) throw Error('record_owner_mismatch');
+    const prior = existing ? Number(existing.revision) : 0;
+    if (prior && Number(record.revision) !== prior) throw Error('record_revision_conflict');
+    // A caller cannot claim a previously existing revision for a newly inserted record.
+    if (!prior && record.revision != null) throw Error('record_revision_conflict');
+    return applyAuditMetadata(next, prior + 1, existing?.record_hash || null);
+  }
 
   if (!databaseConfigured()) {
-    if (durableRequired()) throw new Error('durable_postgresql_required');
+    if (durableRequired()) throw Error('durable_postgresql_required');
     const revisions = MEMORY_REVISIONS.get(record.requestId) || [];
     const previous = revisions[revisions.length - 1] || null;
-    applyAuditMetadata(record, previous ? previous.revision + 1 : 1, previous?.recordHash || null);
-    revisions.push(JSON.parse(JSON.stringify(record)));
-    MEMORY_REVISIONS.set(record.requestId, revisions);
-    remember(record);
+    revisionMetadata(previous ? {owner_id:previous.ownerId,revision:previous.revision,record_hash:previous.recordHash} : null);
+    revisions.push(JSON.parse(JSON.stringify(next)));
+    MEMORY_REVISIONS.set(next.requestId, revisions);
+    remember(next);
+    Object.assign(record, next);
     return record;
   }
 
   await ensureSchema();
-  const db = getPool();
-  await db.query('BEGIN');
   try {
-    await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [record.requestId]);
-    const current = await db.query(
-      'SELECT owner_id, revision, record_hash FROM omos_decision_records WHERE request_id = $1 FOR UPDATE',
-      [record.requestId]
-    );
-    const existing = current.rows[0] || null;
-    if (existing && existing.owner_id !== owner) throw new Error('record_owner_mismatch');
-
-    const revision = existing ? Number(existing.revision) + 1 : 1;
-    const previousRecordHash = existing?.record_hash || null;
-    applyAuditMetadata(record, revision, previousRecordHash);
-
-    await db.query(
-      `INSERT INTO omos_decision_record_revisions
-        (request_id, revision, owner_id, record_hash, previous_record_hash, record)
-       VALUES ($1,$2,$3,$4,$5,$6::jsonb)`,
-      [record.requestId, revision, owner, record.recordHash, previousRecordHash, JSON.stringify(record)]
-    );
-
-    await db.query(
-      `INSERT INTO omos_decision_records
-        (request_id, owner_id, mode, output_status, verification_status, human_decision, started_at, completed_at, updated_at, revision, record_hash, previous_record_hash, record)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12::jsonb)
-       ON CONFLICT (request_id) DO UPDATE SET
-         owner_id = EXCLUDED.owner_id,
-         mode = EXCLUDED.mode,
-         output_status = EXCLUDED.output_status,
-         verification_status = EXCLUDED.verification_status,
-         human_decision = EXCLUDED.human_decision,
-         completed_at = EXCLUDED.completed_at,
-         updated_at = NOW(),
-         revision = EXCLUDED.revision,
-         record_hash = EXCLUDED.record_hash,
-         previous_record_hash = EXCLUDED.previous_record_hash,
-         record = EXCLUDED.record`,
-      [
-        record.requestId,
-        owner,
-        record.mode || 'unknown',
-        record.outputStatus || 'UNKNOWN',
-        record.verificationStatus || null,
-        record.humanGate?.decision || null,
-        record.startedAt || new Date().toISOString(),
-        record.completedAt || null,
-        revision,
-        record.recordHash,
-        previousRecordHash,
-        JSON.stringify(record)
-      ]
-    );
-    await db.query('COMMIT');
-    remember(record);
-    return record;
+    await withTransaction(getPool(), async (db) => {
+      await db.query('SELECT pg_advisory_xact_lock(hashtext($1))', [next.requestId]);
+      const current = await db.query(
+        'SELECT owner_id, revision, record_hash FROM omos_decision_records WHERE request_id = $1 FOR UPDATE',
+        [next.requestId]
+      );
+      revisionMetadata(current.rows[0] || null);
+      const { revision, previousRecordHash } = next;
+      await db.query(
+        `INSERT INTO omos_decision_record_revisions
+          (request_id, revision, owner_id, record_hash, previous_record_hash, record)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb)`,
+        [next.requestId, revision, owner, next.recordHash, previousRecordHash, JSON.stringify(next)]
+      );
+      await db.query(
+        `INSERT INTO omos_decision_records
+          (request_id, owner_id, mode, output_status, verification_status, human_decision, started_at, completed_at, updated_at, revision, record_hash, previous_record_hash, record)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NOW(),$9,$10,$11,$12::jsonb)
+         ON CONFLICT (request_id) DO UPDATE SET
+           owner_id = EXCLUDED.owner_id,
+           mode = EXCLUDED.mode,
+           output_status = EXCLUDED.output_status,
+           verification_status = EXCLUDED.verification_status,
+           human_decision = EXCLUDED.human_decision,
+           completed_at = EXCLUDED.completed_at,
+           updated_at = NOW(),
+           revision = EXCLUDED.revision,
+           record_hash = EXCLUDED.record_hash,
+           previous_record_hash = EXCLUDED.previous_record_hash,
+           record = EXCLUDED.record`,
+        [next.requestId, owner, next.mode || 'unknown', next.outputStatus || 'UNKNOWN',
+          next.verificationStatus || null, next.humanGate?.decision || null,
+          next.startedAt || new Date().toISOString(), next.completedAt || null,
+          revision, next.recordHash, previousRecordHash, JSON.stringify(next)]
+      );
+    });
   } catch (error) {
-    await db.query('ROLLBACK');
-    throw error;
+    if (['record_revision_conflict','record_owner_mismatch'].includes(error.message)) throw error;
+    markUnavailable();
+    throw Error('database_unavailable');
   }
+  remember(next);
+  Object.assign(record, next);
+  return record;
 }
 
 async function getRecord(requestId, ownerId) {
@@ -255,7 +305,7 @@ async function getRecord(requestId, ownerId) {
   }
   if (durableRequired()) throw new Error('durable_postgresql_required');
   const record = MEMORY_STORE.get(requestId) || null;
-  return record?.ownerId === owner ? record : null;
+  return record?.ownerId === owner ? JSON.parse(JSON.stringify(record)) : null;
 }
 
 async function listRecords(limit = 20, ownerId) {
@@ -270,7 +320,7 @@ async function listRecords(limit = 20, ownerId) {
     return result.rows.map((row) => row.record);
   }
   if (durableRequired()) throw new Error('durable_postgresql_required');
-  return [...MEMORY_STORE.values()].filter((record) => record.ownerId === owner).slice(-safeLimit).reverse();
+  return [...MEMORY_STORE.values()].filter((record) => record.ownerId === owner).slice(-safeLimit).reverse().map((record) => JSON.parse(JSON.stringify(record)));
 }
 
 async function verifyAuditChain(requestId, ownerId) {
@@ -326,11 +376,11 @@ async function hydrateRecent(limit = 100, ownerId) {
 function getPersistenceStatus() {
   return {
     backend: databaseConfigured() ? 'postgresql' : 'memory',
-    durable: databaseConfigured(),
+    durable: databaseConfigured() && initialized && !initializationError,
     durableRequired: durableRequired(),
     configured: databaseConfigured(),
     initialized,
-    error: initializationError ? initializationError.message : null,
+    error: initializationError,
     table: databaseConfigured() ? 'omos_decision_records' : null,
     auditTable: databaseConfigured() ? 'omos_decision_record_revisions' : null
   };
@@ -342,6 +392,7 @@ async function closeStore() {
     pool = null;
   }
   initialized = false;
+  initializationError = null;
 }
 
 function clearMemoryStoreForTests() {
@@ -355,6 +406,7 @@ module.exports = {
   listRecords,
   hydrateRecent,
   initializePersistence,
+  refreshPersistence,
   getPersistenceStatus,
   verifyAuditChain,
   summary,
