@@ -10,12 +10,13 @@ function loadWithPool() {
   const original = Module._load;
   const calls = [];
   const records = new Map(), revisions = [];
-  let connections = 0, releases = 0, failNextWrite = false, options;
+  let connections = 0, releases = 0, failNextWrite = false, readinessDenied = false, options;
   class Pool {
     constructor(value){options=value;}
     on() {}
     async end() {}
     async query(sql, params = []) {
+      if (readinessDenied && /FROM omos_decision_record[s_]/.test(sql)) throw Error("permission denied private driver context");
       if (/^(BEGIN|COMMIT|ROLLBACK)|pg_advisory_xact_lock|FOR UPDATE|INSERT INTO omos_decision_record_revisions/i.test(sql.trim())) {
         throw Error('transaction statement dispatched on pool');
       }
@@ -59,7 +60,7 @@ function loadWithPool() {
   };
   const store = require(filename);
   return {store, calls,records,revisions, get connections(){return connections;},get releases(){return releases;},get options(){return options;},
-    fail(){failNextWrite=true;}, restore(){Module._load=original;delete require.cache[filename];}};
+    fail(){failNextWrite=true;}, denyReadiness(){readinessDenied=true;}, restore(){Module._load=original;delete require.cache[filename];}};
 }
 test('PostgreSQL is not durable until initialized; initialization and record writes use checked-out transactional clients', async() => {
   const env={...process.env}; process.env.DATABASE_URL='postgresql://sample:sample@localhost:5432/test';
@@ -121,5 +122,18 @@ test('remote PostgreSQL requires certificate validation; URL sslmode cannot over
   process.env.OMOS_DB_SSL='false';
   await assert.rejects(fixture.store.initializePersistence(),/database_tls_required/);
   assert.equal(fixture.store.getPersistenceStatus().durable,false);
+ } finally { await fixture.store.closeStore();fixture.restore();for(const k of Object.keys(process.env))if(!(k in previous))delete process.env[k];Object.assign(process.env,previous); }
+});
+
+test('readiness checks actual Decision Record and revision table access, not only socket connectivity',async()=>{
+ const previous={...process.env};process.env.NODE_ENV='test';process.env.DATABASE_URL='postgresql://sample:sample@localhost:5432/test';process.env.OMOS_DB_SSL='false';
+ const fixture=loadWithPool();
+ try {
+  await fixture.store.initializePersistence();
+  assert(fixture.calls.some(sql=>/FROM omos_decision_records LIMIT 0/i.test(sql)));
+  assert(fixture.calls.some(sql=>/FROM omos_decision_record_revisions LIMIT 0/i.test(sql)));
+  fixture.denyReadiness();
+  const status=await fixture.store.refreshPersistence();
+  assert.equal(status.durable,false);assert.equal(status.initialized,false);assert.equal(status.error,'database_unavailable');
  } finally { await fixture.store.closeStore();fixture.restore();for(const k of Object.keys(process.env))if(!(k in previous))delete process.env[k];Object.assign(process.env,previous); }
 });

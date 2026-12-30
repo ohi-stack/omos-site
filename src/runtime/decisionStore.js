@@ -130,6 +130,12 @@ async function applyMigrations(client) {
   }
 }
 
+async function probeRecordTables(db) {
+  // Validate schema and read privileges without loading any customer records.
+  await db.query('SELECT request_id, owner_id, revision, record_hash, record FROM omos_decision_records LIMIT 0');
+  await db.query('SELECT request_id, owner_id, revision, record_hash, previous_record_hash, record FROM omos_decision_record_revisions LIMIT 0');
+}
+
 async function initializePersistence() {
   if (initialized && !initializationError) return getPersistenceStatus();
   if (initializing) return initializing;
@@ -147,6 +153,7 @@ async function initializePersistence() {
       await withTransaction(getPool(), async (client) => {
         await client.query('SELECT 1');
         await applyMigrations(client);
+        await probeRecordTables(client);
       });
       initialized = true;
       initializationError = null;
@@ -169,7 +176,7 @@ async function ensureSchema() {
 async function refreshPersistence() {
   // A public status request never starts migrations. Initialization occurs on startup or authorized work.
   if (databaseConfigured() && initialized) {
-    try { await getPool().query('SELECT 1'); }
+    try { await probeRecordTables(getPool()); }
     catch (_) { markUnavailable(); }
   }
   return getPersistenceStatus();
